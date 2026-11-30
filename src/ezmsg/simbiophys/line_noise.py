@@ -19,6 +19,7 @@ from array_api_compat import get_namespace
 from ezmsg.baseproc import (
     BaseStatefulTransformer,
     BaseTransformerUnit,
+    guess_stream_dim,
     processor_state,
 )
 from ezmsg.util.messages.axisarray import AxisArray, AxisBase
@@ -89,7 +90,9 @@ class LineNoiseTransformer(BaseStatefulTransformer[LineNoiseSettings, AxisArray,
 
     def _chunk_axis(self, message: AxisArray) -> AxisBase | None:
         """The axis the stream grows along, however the producer named it."""
-        dim = message.stream_dim or next((d for d in self.STREAMING_DIMS if d in message.dims), None)
+        dim = message.stream_dim
+        if dim is None:
+            dim = guess_stream_dim(message, self.STREAMING_DIMS)
         return message.axes.get(dim)
 
     def _hash_message(self, message: AxisArray) -> int:

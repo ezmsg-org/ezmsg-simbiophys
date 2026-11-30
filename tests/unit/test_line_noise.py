@@ -44,6 +44,15 @@ class TestLineNoiseTransformer:
         p = np.abs(rfft(y - y.mean())) ** 2
         assert abs(f[np.argmax(p)] - 60.0) < 0.5
 
+    def test_undeclared_stream_dim_found_by_unit_not_name(self):
+        """No ``stream_dim`` and no dim called ``time``: the seconds axis still gives the sample period."""
+        fs = 30000.0
+        tr = LineNoiseTransformer(LineNoiseSettings(freq=60.0, amp=7.0, drift_rate=0.0, seed=1))
+        msg = AxisArray(np.zeros((int(fs), 1)), dims=["t", "ch"], axes={"t": AxisArray.TimeAxis(fs=fs)})
+        y = tr(msg).data[:, 0]
+        p = np.abs(rfft(y - y.mean())) ** 2
+        assert abs(rfftfreq(len(y), 1 / fs)[np.argmax(p)] - 60.0) < 0.5
+
     def test_continuity_across_chunks(self):
         fs = 30000.0
         tr = LineNoiseTransformer(LineNoiseSettings(freq=60.0, amp=1.0, drift_rate=0.1, seed=3))

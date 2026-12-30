@@ -9,6 +9,7 @@ neural signals.
 
    mouse_to_ecephys
    spiral_to_lfp
+   learned_velocity
 
 Overview
 --------

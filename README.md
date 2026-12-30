@@ -2,6 +2,8 @@
 
 [ezmsg](https://www.ezmsg.org) namespace package for simulating biophysical signals such as ECG, EEG, and intracranial recordings.
 
+See [Learned velocity simulation](LEARNED.md) for the experimental count and waveform generator.
+
 ## Installation
 
 Install from PyPI:

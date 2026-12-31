@@ -1,4 +1,4 @@
-"""Rolling and planned velocity-to-count models exported as numeric NumPy archives."""
+"""Velocity binning, population counts and spike event placement."""
 
 import ezmsg.core as ez
 import numpy as np
@@ -8,7 +8,8 @@ from ezmsg.sigproc.util.segment import ConfigChain
 from ezmsg.util.messages.axisarray import AxisArray
 from ezmsg.util.messages.util import replace
 
-BIN = 0.060
+from .population import DT as BIN
+from .population import PopulationEncoder, SyntheticParticipant
 
 
 def _check(msg, width=2):
@@ -21,12 +22,12 @@ def _check(msg, width=2):
 
 
 def with_preview(message: AxisArray, future_mps: np.ndarray) -> AxisArray:
-    """Attach three known bins after the message. Input and future are 60 ms averages in m/s."""
+    """Attach 18 known bins after the message. Input and future are 20 ms averages in m/s."""
     if not np.isclose(_check(message), BIN, rtol=1e-7, atol=1e-12):
-        raise ValueError("Preview requires 60 ms bins")
-    future = np.asarray(future_mps, dtype=np.float32)
-    if future.shape != (3, 2) or not np.isfinite(future).all():
-        raise ValueError("Provide three finite future velocity pairs in m/s")
+        raise ValueError("Preview requires 20 ms bins")
+    future = np.asarray(future_mps, dtype=float)
+    if future.shape != (18, 2) or not np.isfinite(future).all():
+        raise ValueError("Provide 18 finite future velocity pairs in m/s")
     return replace(message, attrs={**message.attrs, "preview_mps": future.tolist()})
 
 
@@ -41,7 +42,7 @@ class VelocityBinsState:
 
 
 class VelocityBinsTransformer(BaseStatefulTransformer[VelocityBinsSettings, AxisArray, AxisArray, VelocityBinsState]):
-    """Integrate equal-duration Cartesian velocities over full 60 ms bins only."""
+    """Integrate equal-duration Cartesian velocities over full 20 ms bins only."""
 
     def _reset_state(self, message):
         self.state.pending = np.empty((0, 2), dtype=np.float64)
@@ -51,9 +52,9 @@ class VelocityBinsTransformer(BaseStatefulTransformer[VelocityBinsSettings, Axis
         dt = _check(message)
         n = round(BIN / dt)
         if n < 1 or not np.isclose(n * dt, BIN, rtol=1e-7, atol=1e-12):
-            raise ValueError("Input sample period must divide 60 ms exactly")
+            raise ValueError("Input sample period must divide 20 ms exactly")
         if "preview_mps" in message.attrs and n != 1:
-            raise ValueError("Preview requires pre-binned 60 ms input")
+            raise ValueError("Preview requires pre-binned 20 ms input")
         scale = self.settings.meters_per_unit
         if not np.isfinite(scale) or scale <= 0:
             raise ValueError("meters_per_unit must be positive and finite")
@@ -76,155 +77,63 @@ class VelocityBinsUnit(BaseTransformerUnit[VelocityBinsSettings, AxisArray, Axis
     SETTINGS = VelocityBinsSettings
 
 
-def _design(window):
-    """Five velocities, oldest first. Current bin is row 4 (rolling) or 1 (preview)."""
-    speed = np.linalg.norm(window, axis=1)
-    s = speed[1:-1]
-    ds = (speed[2:] - speed[:-2]) * 0.5
-    f = np.clip(s / 1.2, 0, 1)
-    phase = np.column_stack((2 * f - 1, 0.65 * np.sign(ds) * np.sqrt(4 * f * (1 - f))))
-    ring = window[1:-1] / np.maximum(0.05, s[:, None]) * np.array([1.35, 1], dtype=np.float32)
-    taps = np.column_stack((window[1:-1], s, ds, phase + 0.3 * ring, np.float32(np.sqrt(0.91)) * ring))
-    return np.concatenate((np.zeros(15, dtype=np.float32), taps.ravel()))
-
-
-class CountModel:
-    """Session-specific rates and AR log gains, optionally paired with preview weights."""
-
-    def __init__(self, path, *, preview=False):
-        with np.load(path, allow_pickle=False) as data:
-            version = data["format_version"].item()
-            if version not in (1, 2) or (preview and version != 2):
-                raise ValueError("Expected v1 rolling or v2 paired count model")
-            self.has_preview = version == 2
-            prefix = "preview." if preview else ""
-            if prefix + "individual" not in data or prefix + "ar" not in data:
-                raise ValueError("Missing count model parameters")
-            self._load(data, prefix)
-
-    def _load(self, data, prefix):
-        def get(name, shape):
-            x = data[prefix + name].astype(np.float32)
-            if x.shape != shape or not np.isfinite(x).all():
-                raise ValueError(f"Invalid {name}, expected {shape} finite values")
-            return x
-
-        self.channels = data[prefix + "individual"].size
-        rank = data[prefix + "ar"].size
-        if not self.channels or not rank:
-            raise ValueError("Model requires channels and factors")
-        self.threshold = get("threshold", ()).item()
-        self.w = get("loadings", (5, self.channels, rank))
-        self.private = get("individual", (self.channels,))
-        self.ar = get("ar", (rank,))
-        if (np.abs(self.ar) > 1).any() or self.threshold < 0 or (self.private < 0).any():
-            raise ValueError("Invalid noise dynamics or speed threshold")
-        self.innov = np.sqrt(1 - self.ar**2)
-        self.fix = 0.5 * ((self.w**2).sum(-1) + self.private**2)
-        self.layers = [
-            (get(f"layers.{i}.weight", (b, a)), get(f"layers.{i}.bias", (b,)))
-            for i, a, b in ((0, 39, 64), (2, 64, 64), (4, 64, self.channels))
-        ]
-
-    def rates(self, window):
-        x = _design(window)
-        for w, b in self.layers[:-1]:
-            x = w @ x + b
-            x = x / (1 + np.exp(-np.clip(x, -80, 80)))
-        w, b = self.layers[-1]
-        return np.exp(np.clip(w @ x + b, -9, 4))
-
-    def sector(self, window):
-        x, y = window[2]
-        if np.hypot(x, y) <= self.threshold:
-            return 0
-        return 1 + int(np.floor(np.arctan2(y, x) * (2 / np.pi) + 0.5)) % 4
-
-
-class LearnedCountsSettings(ez.Settings):
-    model_file: str
+class PopulationCountsSettings(ez.Settings):
+    model_file: str | None = None
+    output_ch: int = 192
+    participant_seed: int = 42
     seed: int = 6767
-    expected_channels: int | None = None
 
 
 @processor_state
-class LearnedCountsState:
-    model: CountModel | None = None
-    preview: CountModel | None = None
-    using_preview: bool = False
-    history: np.ndarray | None = None
-    z: np.ndarray | None = None
-    e: np.ndarray | None = None
-    rng: np.random.Generator | None = None
+class PopulationCountsState:
+    encoder: PopulationEncoder | None = None
     axis: AxisArray.CoordinateAxis | None = None
     configs: ConfigChain | None = None
 
 
-class LearnedCountsTransformer(
-    BaseStatefulTransformer[LearnedCountsSettings, AxisArray, AxisArray, LearnedCountsState]
+class PopulationCountsTransformer(
+    BaseStatefulTransformer[PopulationCountsSettings, AxisArray, AxisArray, PopulationCountsState]
 ):
-    """Generate sampled counts directly from 60 ms Cartesian velocity bins in m/s."""
+    """Generate counts from Cartesian velocity. Look ahead only on explicit preview."""
 
     def _reset_state(self, message):
+        cfg = self.settings
+        person = SyntheticParticipant(seed=cfg.participant_seed, channels=cfg.output_ch, model=cfg.model_file)
         s = self.state
-        s.model = CountModel(self.settings.model_file)
-        n = s.model.channels
-        s.preview = CountModel(self.settings.model_file, preview=True) if s.model.has_preview else None
-        if s.preview is not None and s.preview.channels != n:
-            raise ValueError("Rolling and preview channel counts must match")
-        if self.settings.expected_channels not in (None, n):
-            raise ValueError(f"Model has {n} output channels")
+        s.encoder = person.encoder(seed=cfg.seed)
+        n = s.encoder.n_channels
         s.axis = AxisArray.CoordinateAxis(data=np.array([f"ch{i}" for i in range(n)]), dims=["ch"])
         s.axis.fingerprint
-        s.configs = ConfigChain("learned_counts", n)
-        s.rng = np.random.default_rng(self.settings.seed)
-        self._reset_segment(message)
-
-    def _reset_segment(self, message):
-        self.state.history = np.zeros((5, 2), dtype=np.float32)
-        self.state.z = self.state.e = None
+        s.configs = ConfigChain("population_counts", s.encoder.pin, s.encoder.qc)
 
     def _process(self, message):
         if not np.isclose(_check(message), BIN, rtol=1e-7, atol=1e-12):
-            raise ValueError("LearnedCounts requires 60 ms bins")
-        s = self.state
+            raise ValueError("PopulationCounts requires 20 ms velocity bins")
         attrs = dict(message.attrs)
-        planned = "preview_mps" in attrs
-        m = s.preview if planned else s.model
-        if planned:
-            if m is None:
-                raise ValueError("Preview requires a paired model")
-            future = np.asarray(attrs.pop("preview_mps"), dtype=np.float32)
-            if future.shape != (3, 2) or not np.isfinite(future).all():
-                raise ValueError("Invalid preview_mps")
-            timeline = np.concatenate((s.history[-1:], message.data, future)).astype(np.float32)
-        if len(message.data) and planned != s.using_preview:
-            # Independently fitted factors have no shared basis across models.
-            s.z = s.e = None
-            s.using_preview = planned
-        out = np.empty((len(message.data), m.channels), dtype=np.int32)
-        for i, row in enumerate(message.data):
-            s.history[:-1] = s.history[1:]
-            s.history[-1] = row
-            z = s.rng.standard_normal(m.ar.shape)
-            e = s.rng.standard_normal(m.channels)
-            s.z = z if s.z is None else m.ar * s.z + m.innov * z
-            s.e = e if s.e is None else 0.75 * s.e + np.sqrt(0.4375) * e
-            window = timeline[i : i + 5] if planned else s.history
-            j = m.sector(window)
-            gain = m.w[j] @ s.z + m.private * s.e - m.fix[j]
-            out[i] = s.rng.poisson(m.rates(window) * np.exp(gain))
+        timeline = None
+        if "preview_mps" in attrs:
+            preview = np.asarray(attrs.pop("preview_mps"), dtype=float)
+            if preview.shape != (18, 2) or not np.isfinite(preview).all():
+                raise ValueError("Expected 18 finite future XY velocity pairs")
+            timeline = np.concatenate((message.data, preview))
+        enc = self.state.encoder
+        counts = np.empty((len(message.data), enc.n_channels), dtype=np.int64)
+        for i, velocity in enumerate(message.data):
+            future = None if timeline is None else timeline[i + 1 : i + 19]
+            counts[i] = enc.step(velocity, preview=future)
         return replace(
             message,
-            data=out,
-            axes={**message.axes, "ch": s.axis},
-            attrs={**attrs, "unit": "count", "preview_bins": 3 if planned else 0},
-            config_id=s.configs.update(message.config_id),
+            data=counts,
+            axes={**message.axes, "ch": self.state.axis},
+            attrs={**attrs, "unit": "count", "preview_bins": 18 if timeline is not None else 0},
+            config_id=self.state.configs.update(message.config_id),
         )
 
 
-class LearnedCountsUnit(BaseTransformerUnit[LearnedCountsSettings, AxisArray, AxisArray, LearnedCountsTransformer]):
-    SETTINGS = LearnedCountsSettings
+class PopulationCountsUnit(
+    BaseTransformerUnit[PopulationCountsSettings, AxisArray, AxisArray, PopulationCountsTransformer]
+):
+    SETTINGS = PopulationCountsSettings
 
 
 class CountEventsSettings(ez.Settings):

@@ -1,32 +1,38 @@
-"""Cartesian velocity to learned spike counts and optional synthetic ecephys."""
+"""Cartesian velocity to population spike counts and optional synthetic ecephys."""
 
 import ezmsg.core as ez
 import numpy as np
+from ezmsg.baseproc import BaseStatefulTransformer, BaseTransformerUnit, processor_state
 from ezmsg.event.kernel import ArrayKernel, MultiKernel
 from ezmsg.event.kernel_insert import SparseKernelInserterSettings, SparseKernelInserterUnit
 from ezmsg.sigproc.coordinatespaces import CoordinateMode, CoordinateSpaces, CoordinateSpacesSettings
 from ezmsg.sigproc.math.add import Add
 from ezmsg.util.messages.axisarray import AxisArray
+from ezmsg.util.messages.util import replace
 
+from ..array_field import ArrayField
 from ..dnss.wfs import WF_UNIT, wf_orig
 from ..learned_counts import (
     CountEventsSettings,
     CountEventsUnit,
-    CountModel,
-    LearnedCountsSettings,
-    LearnedCountsUnit,
+    PopulationCountsSettings,
+    PopulationCountsUnit,
     VelocityBinsSettings,
     VelocityBinsUnit,
 )
 from ..line_noise import LineNoiseSettings, LineNoiseUnit
+from ..population import SyntheticParticipant
 from ._signal_unit import SignalUnit, SignalUnitSettings
 from .velocity2lfp import Velocity2LFP, Velocity2LFPSettings
 
 
-class LearnedVelocitySettings(ez.Settings):
+class PopulationVelocitySettings(ez.Settings):
     """All velocities are converted to m/s before they reach either branch."""
 
-    model_file: str
+    model_file: str | None = None
+    output_ch: int = 192
+    participant_seed: int = 42
+    field: bool = False
     meters_per_unit: float = 1.0
     output_fs: float = 30000.0
     max_velocity: float = 0.315
@@ -38,18 +44,45 @@ class LearnedVelocitySettings(ez.Settings):
     seed: int = 6767
 
 
-class LearnedVelocityEncoder(ez.Collection):
-    """Learned count dynamics with the existing waveform and colored LFP synthesis."""
+@processor_state
+class _FieldState:
+    field: ArrayField | None = None
 
-    SETTINGS = LearnedVelocitySettings
+
+class _FieldTransformer(BaseStatefulTransformer[PopulationVelocitySettings, AxisArray, AxisArray, _FieldState]):
+    def _reset_state(self, message):
+        cfg = self.settings
+        if cfg.field:
+            person = SyntheticParticipant(seed=cfg.participant_seed, channels=cfg.output_ch, model=cfg.model_file)
+            with np.load(person.field_profile(), allow_pickle=False) as f:
+                self.state.field = ArrayField(f["gains"], f["array"], seed=cfg.seed + 4)
+        else:
+            self.state.field = None
+
+    def _process(self, message):
+        field = self.state.field
+        if field is None:
+            return message
+        return replace(message, data=field.highpass(message.data) + field.low(len(message.data)))
+
+
+class _FieldUnit(BaseTransformerUnit[PopulationVelocitySettings, AxisArray, AxisArray, _FieldTransformer]):
+    SETTINGS = PopulationVelocitySettings
+
+
+class PopulationVelocityEncoder(ez.Collection):
+    """Procedural or fitted population dynamics with the existing waveform and colored LFP synthesis."""
+
+    SETTINGS = PopulationVelocitySettings
     INPUT_SIGNAL = ez.InputTopic(AxisArray)
     BINS = VelocityBinsUnit()
-    COUNTS = LearnedCountsUnit()
+    COUNTS = PopulationCountsUnit()
     EVENTS = CountEventsUnit()
     WAVEFORMS = SparseKernelInserterUnit()
     UNIT = SignalUnit()
     COORDS = CoordinateSpaces()
     LFP = Velocity2LFP()
+    FIELD = _FieldUnit()
     ADD = Add()
     LINE_NOISE = LineNoiseUnit()
     OUTPUT_COUNTS = ez.OutputTopic(AxisArray)
@@ -57,9 +90,16 @@ class LearnedVelocityEncoder(ez.Collection):
 
     def configure(self):
         s = self.SETTINGS
-        n = CountModel(s.model_file).channels
+        n = s.output_ch
+        if s.field and s.output_fs != 30000:
+            raise ValueError("Array fields require 30 kHz output")
+        self.FIELD.apply_settings(s)
         self.BINS.apply_settings(VelocityBinsSettings(meters_per_unit=s.meters_per_unit))
-        self.COUNTS.apply_settings(LearnedCountsSettings(model_file=s.model_file, seed=s.seed, expected_channels=n))
+        self.COUNTS.apply_settings(
+            PopulationCountsSettings(
+                model_file=s.model_file, seed=s.seed, participant_seed=s.participant_seed, output_ch=n
+            )
+        )
         self.EVENTS.apply_settings(CountEventsSettings(output_fs=s.output_fs, seed=s.seed + 1))
         self.WAVEFORMS.apply_settings(
             SparseKernelInserterSettings(
@@ -91,7 +131,8 @@ class LearnedVelocityEncoder(ez.Collection):
             (self.UNIT.OUTPUT_SIGNAL, self.ADD.INPUT_SIGNAL_A),
             (self.BINS.OUTPUT_SIGNAL, self.COORDS.INPUT_SIGNAL),
             (self.COORDS.OUTPUT_SIGNAL, self.LFP.INPUT_SIGNAL),
-            (self.LFP.OUTPUT_SIGNAL, self.ADD.INPUT_SIGNAL_B),
+            (self.LFP.OUTPUT_SIGNAL, self.FIELD.INPUT_SIGNAL),
+            (self.FIELD.OUTPUT_SIGNAL, self.ADD.INPUT_SIGNAL_B),
             (self.ADD.OUTPUT_SIGNAL, self.LINE_NOISE.INPUT_SIGNAL),
             (self.LINE_NOISE.OUTPUT_SIGNAL, self.OUTPUT_SIGNAL),
         )

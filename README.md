@@ -2,7 +2,7 @@
 
 [ezmsg](https://www.ezmsg.org) namespace package for simulating biophysical signals such as ECG, EEG, and intracranial recordings.
 
-See [Learned velocity simulation](LEARNED.md) for the experimental count and waveform generator.
+See [Population simulation](POPULATION.md) for streaming from velocity to spike counts and broadband signals, with optional user-supplied weights.
 
 ## Installation
 
